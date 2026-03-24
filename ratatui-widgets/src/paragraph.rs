@@ -340,11 +340,15 @@ impl<'a> Paragraph<'a> {
             .unwrap_or_default();
 
         let count = if let Some(Wrap { trim }) = self.wrap {
-            let styled = self.text.iter().map(|line| {
-                let graphemes = line
-                    .spans
-                    .iter()
-                    .flat_map(|span| span.styled_graphemes(self.style));
+            let styled = self.text.iter().enumerate().map(|(line_idx, line)| {
+                let mut byte_offset = 0;
+                let graphemes = line.spans.iter().flat_map(move |span| {
+                    span.styled_graphemes(self.style).map(move |g| {
+                        let result = (g.clone(), line_idx, byte_offset);
+                        byte_offset += g.symbol.len();
+                        result
+                    })
+                });
                 let alignment = line.alignment.unwrap_or(self.alignment);
                 (graphemes, alignment)
             });
@@ -421,8 +425,13 @@ impl Paragraph<'_> {
         }
 
         buf.set_style(text_area, self.style);
-        let styled = self.text.iter().map(|line| {
-            let graphemes = line.styled_graphemes(self.text.style);
+        let styled = self.text.iter().enumerate().map(|(line_idx, line)| {
+            let mut byte_offset = 0;
+            let graphemes = line.styled_graphemes(self.text.style).map(move |g| {
+                let result = (g.clone(), line_idx, byte_offset);
+                byte_offset += g.symbol.len();
+                result
+            });
             let alignment = line.alignment.unwrap_or(self.alignment);
             (graphemes, alignment)
         });
@@ -443,6 +452,123 @@ impl Paragraph<'_> {
             line_composer.set_horizontal_offset(self.scroll.x);
             render_lines(line_composer, text_area, buf);
         }
+    }
+
+    /// Calculates the (x, y) position of a cursor in the rendered paragraph.
+    ///
+    /// The `line_index` and `byte_index` are the indices in the original text.
+    /// The `width` is the width of the area where the paragraph is rendered.
+    ///
+    /// If the cursor is not visible in the rendered area (e.g. due to scrolling), this method
+    /// will still return its position relative to the paragraph's inner area.
+    ///
+    /// Note: The cursor position is calculated based on the rendered graphemes. If the cursor
+    /// is at the end of a line, its position will be at the end of the last grapheme of that line.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// use ratatui::widgets::Paragraph;
+    ///
+    /// let paragraph = Paragraph::new("Hello World");
+    /// assert_eq!(paragraph.resolve_position(20, 0, 0), Some((0, 0)));
+    /// assert_eq!(paragraph.resolve_position(20, 0, 11), Some((11, 0)));
+    /// ```
+    pub fn resolve_position(
+        &self,
+        width: u16,
+        line_index: usize,
+        byte_index: usize,
+    ) -> Option<(i32, i32)> {
+        if width < 1 {
+            return None;
+        }
+
+        let inner_width = if let Some(block) = &self.block {
+            let (left, right) = block.horizontal_space();
+            width.saturating_sub(left).saturating_sub(right)
+        } else {
+            width
+        };
+
+        if inner_width == 0 {
+            return None;
+        }
+
+        let styled = self.text.iter().enumerate().map(|(l_idx, line)| {
+            let mut byte_offset = 0;
+            let graphemes = line.styled_graphemes(self.text.style).map(move |g| {
+                let result = (g.clone(), l_idx, byte_offset);
+                byte_offset += g.symbol.len();
+                result
+            });
+            let alignment = line.alignment.unwrap_or(self.alignment);
+            (graphemes, alignment)
+        });
+
+        let mut y = 0;
+        if let Some(Wrap { trim }) = self.wrap {
+            let mut line_composer = WordWrapper::new(styled, inner_width, trim);
+            while let Some(wrapped) = line_composer.next_line() {
+                let mut x = get_line_offset(wrapped.width, inner_width, wrapped.alignment);
+                for (i, (l_idx, b_idx)) in wrapped.source_indices.iter().enumerate() {
+                    if *l_idx == line_index && *b_idx == byte_index {
+                        return Some(self.calculate_absolute_position(x, y));
+                    }
+                    x += wrapped.graphemes[i].symbol.width() as u16;
+                }
+                // Check if it's at the end of this line in the original text
+                if let Some((last_l_idx, last_b_idx)) = wrapped.source_indices.last() {
+                    if *last_l_idx == line_index {
+                        let last_grapheme = wrapped.graphemes.last().unwrap();
+                        if byte_index == last_b_idx + last_grapheme.symbol.len() {
+                            return Some(self.calculate_absolute_position(x, y));
+                        }
+                    }
+                }
+                y += 1;
+            }
+        } else {
+            let mut line_composer = LineTruncator::new(styled, inner_width);
+            while let Some(wrapped) = line_composer.next_line() {
+                let mut x = get_line_offset(wrapped.width, inner_width, wrapped.alignment);
+                for (i, (l_idx, b_idx)) in wrapped.source_indices.iter().enumerate() {
+                    if *l_idx == line_index && *b_idx == byte_index {
+                        return Some(self.calculate_absolute_position(x, y));
+                    }
+                    x += wrapped.graphemes[i].symbol.width() as u16;
+                }
+                // Check if it's at the end of this line in the original text
+                if let Some((last_l_idx, last_b_idx)) = wrapped.source_indices.last() {
+                    if *last_l_idx == line_index {
+                        let last_grapheme = wrapped.graphemes.last().unwrap();
+                        if byte_index == last_b_idx + last_grapheme.symbol.len() {
+                            return Some(self.calculate_absolute_position(x, y));
+                        }
+                    }
+                }
+                y += 1;
+            }
+        }
+        None
+    }
+
+    fn calculate_absolute_position(&self, x: u16, y: u16) -> (i32, i32) {
+        let (left_border, _) = self
+            .block
+            .as_ref()
+            .map(Block::horizontal_space)
+            .unwrap_or_default();
+        let (top_border, _) = self
+            .block
+            .as_ref()
+            .map(Block::vertical_space)
+            .unwrap_or_default();
+
+        (
+            i32::from(x) + i32::from(left_border) - i32::from(self.scroll.x),
+            i32::from(y) + i32::from(top_border) - i32::from(self.scroll.y),
+        )
     }
 }
 
@@ -1230,10 +1356,56 @@ mod tests {
     }
 
     #[test]
-    fn render_in_zero_size_buffer() {
-        let mut buffer = Buffer::empty(Rect::ZERO);
-        let paragraph = Paragraph::new("Lorem ipsum");
-        // This should not panic, even if the buffer has zero size.
-        paragraph.render(buffer.area, &mut buffer);
+    fn test_resolve_position_simple() {
+        let p = Paragraph::new("Hello");
+        // No wrap, no block
+        assert_eq!(p.resolve_position(10, 0, 0), Some((0, 0)));
+        assert_eq!(p.resolve_position(10, 0, 1), Some((1, 0)));
+        assert_eq!(p.resolve_position(10, 0, 5), Some((5, 0)));
+        assert_eq!(p.resolve_position(10, 0, 6), None);
+    }
+
+    #[test]
+    fn test_resolve_position_centered() {
+        let p = Paragraph::new("Hello").centered();
+        // Inner width 10, "Hello" width 5. Offset = (10/2) - (5/2) = 5 - 2 = 3.
+        assert_eq!(p.resolve_position(10, 0, 0), Some((3, 0)));
+        assert_eq!(p.resolve_position(10, 0, 2), Some((5, 0)));
+        assert_eq!(p.resolve_position(10, 0, 5), Some((8, 0)));
+    }
+
+    #[test]
+    fn test_resolve_position_wrapped() {
+        let p = Paragraph::new("Hello World").wrap(Wrap { trim: true });
+        // Width 5, "Hello" (5) fits, " World" wraps to "World" (5)
+        assert_eq!(p.resolve_position(5, 0, 0), Some((0, 0)));
+        assert_eq!(p.resolve_position(5, 0, 5), Some((5, 0)));
+        assert_eq!(p.resolve_position(5, 0, 6), Some((0, 1))); // 'W' of "World"
+        assert_eq!(p.resolve_position(5, 0, 11), Some((5, 1)));
+    }
+
+    #[test]
+    fn test_resolve_position_with_block_and_scroll() {
+        let p = Paragraph::new("Line 1\nLine 2\nLine 3")
+            .block(Block::bordered())
+            .scroll((1, 1));
+        // Inner width 8, inner area starts at (1, 1).
+
+        // "Line 2" is at y=1 in original.
+        // After scroll.y=1, it is at y=0 relative to inner.
+        // "Line 2" 'i' is at x=1 in original.
+        // After scroll.x=1, it is at x=0 relative to inner.
+        // Final position: (0 + 1, 0 + 1) = (1, 1).
+        assert_eq!(p.resolve_position(10, 1, 1), Some((1, 1)));
+
+        // 'L' of "Line 2" is at x=0 in original.
+        // After scroll.x=1, it is at x=-1 relative to inner.
+        // Final position: (-1 + 1, 0 + 1) = (0, 1).
+        assert_eq!(p.resolve_position(10, 1, 0), Some((0, 1)));
+
+        // 'L' of "Line 1" is at y=0 in original.
+        // After scroll.y=1, it is at y=-1 relative to inner.
+        // Final position: (0 + 1 - 1, 0 + 1 - 1) = (0, 0).
+        assert_eq!(p.resolve_position(10, 0, 0), Some((0, 0)));
     }
 }

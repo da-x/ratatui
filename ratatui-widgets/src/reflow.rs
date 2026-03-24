@@ -24,6 +24,8 @@ pub struct WrappedLine<'lend, 'text> {
     pub width: u16,
     /// Whether the line was aligned left or right
     pub alignment: Alignment,
+    /// The original line index and byte offsets of the graphemes
+    pub source_indices: &'lend [(usize, usize)],
 }
 
 /// A state machine that wraps lines on word boundaries.
@@ -33,28 +35,29 @@ where
     // Outer iterator providing the individual lines
     O: Iterator<Item = (I, Alignment)>,
     // Inner iterator providing the styled symbols of a line Each line consists of an alignment and
-    // a series of symbols
-    I: Iterator<Item = StyledGrapheme<'a>>,
+    // a series of symbols, along with the original line index and byte offset
+    I: Iterator<Item = (StyledGrapheme<'a>, usize, usize)>,
 {
     /// The given, unprocessed lines
     input_lines: O,
     max_line_width: u16,
-    wrapped_lines: VecDeque<Vec<StyledGrapheme<'a>>>,
+    wrapped_lines: VecDeque<Vec<(StyledGrapheme<'a>, usize, usize)>>,
     current_alignment: Alignment,
     current_line: Vec<StyledGrapheme<'a>>,
+    current_indices: Vec<(usize, usize)>,
     /// Removes the leading whitespace from lines
     trim: bool,
 
     // These are cached allocations that hold no state across next_line invocations
-    pending_word: Vec<StyledGrapheme<'a>>,
-    pending_whitespace: VecDeque<StyledGrapheme<'a>>,
-    pending_line_pool: Vec<Vec<StyledGrapheme<'a>>>,
+    pending_word: Vec<(StyledGrapheme<'a>, usize, usize)>,
+    pending_whitespace: VecDeque<(StyledGrapheme<'a>, usize, usize)>,
+    pending_line_pool: Vec<Vec<(StyledGrapheme<'a>, usize, usize)>>,
 }
 
 impl<'a, O, I> WordWrapper<'a, O, I>
 where
     O: Iterator<Item = (I, Alignment)>,
-    I: Iterator<Item = StyledGrapheme<'a>>,
+    I: Iterator<Item = (StyledGrapheme<'a>, usize, usize)>,
 {
     /// Create a new `WordWrapper` with the given lines and maximum line width.
     pub const fn new(lines: O, max_line_width: u16, trim: bool) -> Self {
@@ -64,6 +67,7 @@ where
             wrapped_lines: VecDeque::new(),
             current_alignment: Alignment::Left,
             current_line: vec![],
+            current_indices: vec![],
             trim,
 
             pending_word: Vec::new(),
@@ -74,7 +78,10 @@ where
 
     /// Split an input line (`line_symbols`) into wrapped lines
     /// and cache them to be emitted later
-    fn process_input(&mut self, line_symbols: impl IntoIterator<Item = StyledGrapheme<'a>>) {
+    fn process_input(
+        &mut self,
+        line_symbols: impl IntoIterator<Item = (StyledGrapheme<'a>, usize, usize)>,
+    ) {
         let mut pending_line = self.pending_line_pool.pop().unwrap_or_default();
         let mut line_width = 0;
         let mut word_width = 0;
@@ -85,7 +92,7 @@ where
         self.pending_whitespace.clear();
         pending_line.clear();
 
-        for grapheme in line_symbols {
+        for (grapheme, line_idx, byte_idx) in line_symbols {
             let is_whitespace = grapheme.is_whitespace();
             let symbol_width = grapheme.symbol.width() as u16;
 
@@ -137,7 +144,7 @@ where
                 line_width = 0;
 
                 // remove whitespace up to the end of line
-                while let Some(grapheme) = self.pending_whitespace.front() {
+                while let Some((grapheme, _, _)) = self.pending_whitespace.front() {
                     let width = grapheme.symbol.width() as u16;
 
                     if width > remaining_width {
@@ -158,10 +165,11 @@ where
             // append symbol to a pending buffer
             if is_whitespace {
                 whitespace_width += symbol_width;
-                self.pending_whitespace.push_back(grapheme);
+                self.pending_whitespace
+                    .push_back((grapheme, line_idx, byte_idx));
             } else {
                 word_width += symbol_width;
-                self.pending_word.push(grapheme);
+                self.pending_word.push((grapheme, line_idx, byte_idx));
             }
 
             non_whitespace_previous = !is_whitespace;
@@ -191,9 +199,17 @@ where
         }
     }
 
-    fn replace_current_line(&mut self, line: Vec<StyledGrapheme<'a>>) {
-        let cache = mem::replace(&mut self.current_line, line);
-        if cache.capacity() > 0 {
+    fn replace_current_line(&mut self, line: Vec<(StyledGrapheme<'a>, usize, usize)>) {
+        self.current_line.clear();
+        self.current_indices.clear();
+        self.current_line
+            .extend(line.iter().map(|(g, _, _)| g.clone()));
+        self.current_indices
+            .extend(line.iter().map(|(_, l, b)| (*l, *b)));
+
+        if line.capacity() > 0 {
+            let mut cache = line;
+            cache.clear();
             self.pending_line_pool.push(cache);
         }
     }
@@ -202,7 +218,7 @@ where
 impl<'a, O, I> LineComposer<'a> for WordWrapper<'a, O, I>
 where
     O: Iterator<Item = (I, Alignment)>,
-    I: Iterator<Item = StyledGrapheme<'a>>,
+    I: Iterator<Item = (StyledGrapheme<'a>, usize, usize)>,
 {
     fn next_line<'lend>(&'lend mut self) -> Option<WrappedLine<'lend, 'a>> {
         if self.max_line_width == 0 {
@@ -214,7 +230,7 @@ where
             if let Some(line) = self.wrapped_lines.pop_front() {
                 let line_width = line
                     .iter()
-                    .map(|grapheme| grapheme.symbol.width() as u16)
+                    .map(|(grapheme, _, _)| grapheme.symbol.width() as u16)
                     .sum();
 
                 self.replace_current_line(line);
@@ -222,6 +238,7 @@ where
                     graphemes: &self.current_line,
                     width: line_width,
                     alignment: self.current_alignment,
+                    source_indices: &self.current_indices,
                 });
             }
 
@@ -241,12 +258,13 @@ where
     O: Iterator<Item = (I, Alignment)>,
     // Inner iterator providing the styled symbols of a line Each line consists of an alignment and
     // a series of symbols
-    I: Iterator<Item = StyledGrapheme<'a>>,
+    I: Iterator<Item = (StyledGrapheme<'a>, usize, usize)>,
 {
     /// The given, unprocessed lines
     input_lines: O,
     max_line_width: u16,
     current_line: Vec<StyledGrapheme<'a>>,
+    current_indices: Vec<(usize, usize)>,
     /// Record the offset to skip render
     horizontal_offset: u16,
 }
@@ -254,7 +272,7 @@ where
 impl<'a, O, I> LineTruncator<'a, O, I>
 where
     O: Iterator<Item = (I, Alignment)>,
-    I: Iterator<Item = StyledGrapheme<'a>>,
+    I: Iterator<Item = (StyledGrapheme<'a>, usize, usize)>,
 {
     /// Create a new `LineTruncator` with the given lines and maximum line width.
     pub const fn new(lines: O, max_line_width: u16) -> Self {
@@ -263,6 +281,7 @@ where
             max_line_width,
             horizontal_offset: 0,
             current_line: vec![],
+            current_indices: vec![],
         }
     }
 
@@ -275,7 +294,7 @@ where
 impl<'a, O, I> LineComposer<'a> for LineTruncator<'a, O, I>
 where
     O: Iterator<Item = (I, Alignment)>,
-    I: Iterator<Item = StyledGrapheme<'a>>,
+    I: Iterator<Item = (StyledGrapheme<'a>, usize, usize)>,
 {
     fn next_line<'lend>(&'lend mut self) -> Option<WrappedLine<'lend, 'a>> {
         if self.max_line_width == 0 {
@@ -283,6 +302,7 @@ where
         }
 
         self.current_line.truncate(0);
+        self.current_indices.truncate(0);
         let mut current_line_width = 0;
 
         let mut lines_exhausted = true;
@@ -292,7 +312,7 @@ where
             lines_exhausted = false;
             current_alignment = *alignment;
 
-            for StyledGrapheme { symbol, style } in current_line {
+            for (StyledGrapheme { symbol, style }, line_idx, byte_idx) in current_line {
                 // Ignore characters wider that the total max width.
                 if symbol.width() as u16 > self.max_line_width {
                     continue;
@@ -318,6 +338,7 @@ where
                 };
                 current_line_width += symbol.width() as u16;
                 self.current_line.push(StyledGrapheme { symbol, style });
+                self.current_indices.push((line_idx, byte_idx));
             }
         }
 
@@ -328,6 +349,7 @@ where
                 graphemes: &self.current_line,
                 width: current_line_width,
                 alignment: current_alignment,
+                source_indices: &self.current_indices,
             })
         }
     }
@@ -372,10 +394,16 @@ mod tests {
         text_area_width: u16,
     ) -> (Vec<String>, Vec<u16>, Vec<Alignment>) {
         let text = text.into();
-        let styled_lines = text.iter().map(|line| {
+        let styled_lines = text.iter().enumerate().map(|(line_idx, line)| {
+            let mut byte_offset = 0;
             (
-                line.iter()
-                    .flat_map(|span| span.styled_graphemes(Style::default())),
+                line.iter().flat_map(move |span| {
+                    span.styled_graphemes(Style::default()).map(move |g| {
+                        let res = (g.clone(), line_idx, byte_offset);
+                        byte_offset += g.symbol.len();
+                        res
+                    })
+                }),
                 line.alignment.unwrap_or(Alignment::Left),
             )
         });
@@ -393,6 +421,7 @@ mod tests {
             graphemes,
             width,
             alignment,
+            ..
         }) = composer.next_line()
         {
             let line = graphemes
